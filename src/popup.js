@@ -2,6 +2,7 @@ import { Storage, DEFAULT_AUTO_CONFIG, DEFAULT_BIRTHDAY_WISH, clearCaches } from
 import { API, onAuthRequired } from './utils/api.js';
 import { grabTokensFromKekaTab, saveGrabbedTokens } from './utils/grab-tokens.js';
 import { fetchTodayAttendance } from './utils/attendance.js';
+import { AUTOMATION_LOCK } from './utils/lock.js';
 import { dateKey, hhmmToMinutes, minutesToHHMM, formatDuration, formatClock, unwrap } from './utils/time.js';
 import { fetchBirthdays, birthdayWhen } from './utils/birthdays.js';
 import {
@@ -1305,6 +1306,33 @@ async function busy(buttons, fn) {
   }
 }
 
+// Punches run in the background (see manualPunch there), under the lock it
+// shares with automation, so they can't be cut off by the popup closing.
+// Resolves to { ok, status, locationMissing, returnAt? }; throws on errors.
+async function sendPunch(action, extra = {}) {
+  // Background automation holds the lock while it checks Keka; say why the
+  // tap seems to do nothing for a moment.
+  try {
+    const { held } = await navigator.locks.query();
+    if (held.some(l => l.name === AUTOMATION_LOCK)) {
+      toast('Hang on ⏳ ShiftMate is finishing a background check first…', 'info', 6000);
+    }
+  } catch (_) {}
+  ownBreakWriteUntil = Infinity; // the break writes below are ours
+  let res;
+  try {
+    res = await chrome.runtime.sendMessage({ type: 'manual_punch', action, ...extra });
+  } finally {
+    ownBreakWriteUntil = Date.now() + 2000;
+  }
+  if (!res) throw new Error('ShiftMate’s background didn’t answer. Try again.');
+  // A 401 or AUTH_REQUIRED means the session is dead (api.js returns 401
+  // only after refreshing failed); the background can't show sign-in.
+  if (res.status === 401 || res.error === 'AUTH_REQUIRED') await handleAuthRequired();
+  if (res.error) throw new Error(res.error);
+  return res;
+}
+
 const punchButtons = () => [ui.btnClockIn, ui.btnClockOut, ui.btnReturnNow, ...ui.breakPresets];
 
 // Meme-flavoured copy — ShiftMate is meant to be fun.
@@ -1444,17 +1472,12 @@ function showIdleBreakUI() {
 async function startBreak(mins) {
   await busy(punchButtons(), async () => {
     try {
-      const res = await API.clockInOrOut('OUT');
+      const res = await sendPunch('break_start', { mins });
       if (!res.ok) {
         toast(`Couldn't punch out (Keka returned ${res.status}), so the break didn't start. Try again.`, 'error', 6000);
         return;
       }
-      const returnAt = Date.now() + mins * 60 * 1000;
-      ownBreakWriteUntil = Date.now() + 2000;
-      await Storage.set({
-        [Storage.KEYS.ACTIVE_BREAK]: { startedAt: Date.now(), returnAt, durationMin: mins }
-      });
-      chrome.alarms.create('break_end', { when: returnAt });
+      const { returnAt } = res;
       showActiveBreakUI({ returnAt });
       toast(`Break time! ☕ We’ll punch you back in at ${formatClock(returnAt)}.`, 'success');
       nudgeBackground();
@@ -1470,14 +1493,11 @@ async function returnFromBreak() {
     try {
       // Punch first; only clear the break once we're actually back in, so a
       // failed punch keeps the automatic return in place.
-      const res = await API.clockInOrOut('IN');
+      const res = await sendPunch('break_end');
       if (!res.ok) {
         toast(`Couldn't punch in (Keka returned ${res.status}). Your break is still running — try again.`, 'error', 6000);
         return;
       }
-      chrome.alarms.clear('break_end');
-      ownBreakWriteUntil = Date.now() + 2000;
-      await Storage.clear([Storage.KEYS.ACTIVE_BREAK]);
       setStatus('in', STATUS_TEXT.in);
       showIdleBreakUI();
       toast('Welcome back, legend 🦸 Punched IN.', 'success');
@@ -1492,18 +1512,13 @@ async function returnFromBreak() {
 async function performPunch(type) {
   await busy(punchButtons(), async () => {
     try {
-      const response = await API.clockInOrOut(type);
+      const response = await sendPunch(type);
       if (!response.ok) {
         toast(`Punch ${type} failed (Keka returned ${response.status}). Check you're still signed in and try again.`, 'error', 6000);
         return;
       }
-      if (type === 'IN') {
-        // Punching in by hand ends any running break.
-        chrome.alarms.clear('break_end');
-        ownBreakWriteUntil = Date.now() + 2000;
-        await Storage.clear([Storage.KEYS.ACTIVE_BREAK]);
-        showIdleBreakUI();
-      }
+      // Punching in by hand ends any running break (the background cleared it).
+      if (type === 'IN') showIdleBreakUI();
       setStatus(type === 'IN' ? 'in' : 'out', type === 'IN' ? STATUS_TEXT.in : STATUS_TEXT.out);
       toast(response.locationMissing
         ? `Punched ${type} — but without your location (Chrome couldn’t get it 🛰️). Allow location for Chrome in system settings.`

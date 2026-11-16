@@ -5,6 +5,21 @@ import { ensureClientId } from './auth-login.js';
 import { tenantUrl } from './tenant.js';
 import { getCurrentLocation } from './location.js';
 
+// A stalled Keka request must not hang forever: punches and background
+// automation wait on each other (see utils/lock.js), so one stuck fetch
+// would block the popup's buttons too.
+const REQUEST_TIMEOUT_MS = 30000;
+async function timedFetch(url, options = {}) {
+  try {
+    return await fetch(url, { ...options, signal: options.signal ?? AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
+  } catch (e) {
+    if (e?.name !== 'TimeoutError') throw e;
+    const err = new Error(KEKA_DOWN_MSG);
+    err.timedOut = true;
+    throw err;
+  }
+}
+
 // Fired when API.request can't recover authentication — popup registers a
 // handler that shows the login UI; background just lets the failure surface.
 let authRequiredHandler = null;
@@ -33,10 +48,7 @@ const isDead = (e) => e?.sessionDead !== false;
 // Run fn under a lock shared by the popup and the service worker (same
 // extension origin), so only one token refresh happens at a time.
 function withRefreshLock(fn) {
-  if (typeof navigator !== 'undefined' && navigator.locks?.request) {
-    return navigator.locks.request(REFRESH_LOCK, fn);
-  }
-  return fn();
+  return navigator.locks.request(REFRESH_LOCK, fn);
 }
 
 async function readTokens() {
@@ -62,7 +74,7 @@ async function grantRefresh(refreshToken) {
 
   let response;
   try {
-    response = await fetch('https://app.keka.com/connect/token', {
+    response = await timedFetch('https://app.keka.com/connect/token', {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body
@@ -189,7 +201,7 @@ export const API = {
       'Authorization': `Bearer ${token}`
     };
 
-    let response = await fetch(url, { ...options, headers });
+    let response = await timedFetch(url, { ...options, headers });
 
     // If 401, try one more refresh (including a tab rescan); on failure, surface the 401
     if (response.status === 401) {
@@ -202,7 +214,7 @@ export const API = {
         return response;
       }
       headers['Authorization'] = `Bearer ${token}`;
-      response = await fetch(url, { ...options, headers });
+      response = await timedFetch(url, { ...options, headers });
       // Refreshed token still rejected — credentials are truly dead.
       if (response.status === 401) {
         await notifyAuthRequired();
@@ -234,13 +246,20 @@ export const API = {
     });
 
     const url = await tenantUrl('/k/attendance/api/mytime/attendance/webclockin');
-    const response = await API.request(url, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json"
-      },
-      body
-    });
+    let response;
+    try {
+      response = await API.request(url, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json"
+        },
+        body
+      });
+    } catch (e) {
+      // The request was sent, so Keka may well have recorded it.
+      if (e?.timedOut) throw new Error(`Keka didn't answer in time, so the punch may or may not have gone through. Check your attendance before trying again.`);
+      throw e;
+    }
     // Lets callers tell the user when a required location couldn't be sent.
     response.locationMissing = locationRequired && !locationAddress;
     return response;

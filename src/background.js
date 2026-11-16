@@ -5,6 +5,7 @@ import { fetchBirthdays } from './utils/birthdays.js';
 import { fetchTodayAttendance } from './utils/attendance.js';
 import { getDayStatus, getTargetHours, getInboxCounts, KEKA_ROUTES } from './utils/workday.js';
 import { dateKey, hhmmToMinutes, minutesToHHMM, minutesOfDay, formatDuration, formatClock } from './utils/time.js';
+import { withAutomationLock } from './utils/lock.js';
 
 const DEFAULT_TARGET_HOURS = 8; // used until the shift length is known
 const BADGE_REFRESH_MIN = 1;
@@ -17,24 +18,85 @@ const BREAK_END_GRACE_MS = 10 * 60 * 1000;
 // later than that, skip the day and say so.
 const AUTO_IN_CATCH_UP_MIN = 60;
 
-// All punching automation (tick, auto clock-in, break end, notification
-// buttons) runs one at a time. Each guard reads a "done today" marker and
-// then punches; without this, two runs could both pass the guard.
-function withAutomationLock(fn) {
-  return navigator.locks.request('shiftmate-automation', fn);
-}
 
 chrome.runtime.onInstalled.addListener(async () => {
+  await clearPendingReload(); // any downloaded update is now applied
   chrome.alarms.create('badge_refresh', { periodInMinutes: BADGE_REFRESH_MIN, delayInMinutes: 0.05 });
   await scheduleAutoClockInAlarm();
+  await withAutomationLock(restoreBreakAlarm); // updates may clear alarms mid-break
   await tick();
 });
 chrome.runtime.onStartup.addListener(async () => {
+  await clearPendingReload();
   chrome.alarms.create('badge_refresh', { periodInMinutes: BADGE_REFRESH_MIN, delayInMinutes: 0.05 });
   // May replace today's pending alarm with tomorrow's; tick() catches up.
   await scheduleAutoClockInAlarm();
+  await withAutomationLock(restoreBreakAlarm);
+  checkForUpdate(); // before tick(), so a Keka/network error can't skip it
   await tick();
 });
+
+// Re-create the break_end alarm from the stored break. Runs under the
+// automation lock so it can't race a break the popup is starting. Chrome may drop
+// alarms when the extension updates; without this a break running during
+// an update would never punch you back in. A return time already passed
+// fires at once, and endBreak's grace check decides what to do.
+async function restoreBreakAlarm() {
+  const { [Storage.KEYS.ACTIVE_BREAK]: active } = await Storage.get(Storage.KEYS.ACTIVE_BREAK);
+  if (!active?.returnAt) return;
+  if (await chrome.alarms.get(ALARM_BREAK_END)) return;
+  chrome.alarms.create(ALARM_BREAK_END, { when: Math.max(active.returnAt, Date.now() + 1000) });
+}
+
+// === Faster self-updates ===
+// Chrome checks the store every few hours and applies an update only once
+// the extension is idle. Ask for a check when the browser starts, and apply
+// a downloaded update straight away, between punches.
+async function checkForUpdate() {
+  try {
+    // Chrome throttles this itself and answers 'throttled' if asked too often.
+    await chrome.runtime.requestUpdateCheck?.();
+  } catch (_) { /* unpacked/dev builds have no update URL */ }
+}
+//
+// The event fires once per update. If we can't reload right then (popup
+// open), remember it and retry after each tick: Firefox, unlike Chrome,
+// holds the update until reload() or a browser restart once we listen.
+const PENDING_RELOAD_KEY = 'pending_update_reload';
+chrome.runtime.onUpdateAvailable?.addListener(() => {
+  chrome.storage.local.set({ [PENDING_RELOAD_KEY]: true })
+    .then(applyPendingUpdate)
+    .catch(() => { /* the next tick retries */ });
+});
+
+function clearPendingReload() {
+  return chrome.storage.local.remove(PENDING_RELOAD_KEY).catch(() => {});
+}
+
+async function applyPendingUpdate() {
+  const { [PENDING_RELOAD_KEY]: pending } = await chrome.storage.local.get(PENDING_RELOAD_KEY);
+  if (!pending) return;
+  // Under the automation lock (shared with manual punches) so we never
+  // restart mid-punch. Alarms, break state and settings live in storage and
+  // are restored by onInstalled.
+  await withAutomationLock(async () => {
+    // Don't slam the popup shut while someone is using it.
+    if (await isPopupOpen()) return;
+    await clearPendingReload();
+    chrome.runtime.reload();
+  });
+}
+
+async function isPopupOpen() {
+  try {
+    // getContexts: Chrome 116+, Firefox 127+ (our Firefox build needs 140+).
+    // Missing or failing → assume closed.
+    const popups = await chrome.runtime.getContexts?.({ contextTypes: ['POPUP'] });
+    return !!popups?.length;
+  } catch (_) {
+    return false;
+  }
+}
 
 chrome.alarms.onAlarm.addListener(async (alarm) => {
   if (alarm.name === ALARM_BREAK_END) {
@@ -103,6 +165,13 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     tick().then(() => sendResponse({ ok: true }));
     return true;
   }
+  if (msg.type === 'manual_punch') {
+    withAutomationLock(() => manualPunch(msg)).then(
+      sendResponse,
+      (e) => sendResponse({ ok: false, error: e?.message || 'Unexpected error' })
+    );
+    return true;
+  }
   if (msg.type === 'auto_config_changed') {
     scheduleAutoClockInAlarm().then(() => sendResponse({ ok: true }));
     return true;
@@ -113,6 +182,32 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area === 'sync' && changes[Storage.KEYS.AUTO_CONFIG]) scheduleAutoClockInAlarm();
 });
+
+// === Manual punches (from the popup) ===
+
+// The popup only asks; the punch and the bookkeeping after it run here.
+// If they ran in the popup, closing it mid-flow could leave you punched OUT
+// for a break with no break (and no return alarm) recorded.
+// action: 'IN' | 'OUT' | 'break_start' (with mins) | 'break_end'
+async function manualPunch({ action, mins }) {
+  const type = action === 'OUT' || action === 'break_start' ? 'OUT' : 'IN';
+  const res = await API.clockInOrOut(type);
+  const result = { ok: res.ok, status: res.status, locationMissing: !!res.locationMissing };
+  if (!res.ok) return result;
+  if (action === 'break_start') {
+    const returnAt = Date.now() + mins * 60 * 1000;
+    await Storage.set({
+      [Storage.KEYS.ACTIVE_BREAK]: { startedAt: Date.now(), returnAt, durationMin: mins }
+    });
+    chrome.alarms.create(ALARM_BREAK_END, { when: returnAt });
+    result.returnAt = returnAt;
+  } else if (type === 'IN') {
+    // Punching in (by hand or "Return now") ends any running break.
+    await chrome.alarms.clear(ALARM_BREAK_END);
+    await Storage.clear([Storage.KEYS.ACTIVE_BREAK]);
+  }
+  return result;
+}
 
 // === Break end ===
 
@@ -173,21 +268,35 @@ async function refreshBadge() {
 let tickInFlight = null;
 function tick() {
   if (!tickInFlight) {
-    tickInFlight = withAutomationLock(runTick).finally(() => { tickInFlight = null; });
+    tickInFlight = runTick().finally(() => { tickInFlight = null; });
   }
   return tickInFlight;
 }
 
 async function runTick() {
+  try {
+    // Only the punching part holds the automation lock (its snapshot must
+    // not go stale while the guards decide), so a manual punch waits for
+    // that and not for the birthday and inbox fetches too.
+    const cfg = await withAutomationLock(runAutomation);
+    if (!cfg) return;
+    await maybeNotifyBirthdays(cfg);
+    await maybeCheckInbox(cfg);
+  } finally {
+    await applyPendingUpdate().catch(() => {});
+  }
+}
+
+// Returns the settings it used, or null when today's state is unknown.
+async function runAutomation() {
   const snapshot = await refreshBadge();
-  if (!snapshot) return;
+  if (!snapshot) return null;
   const cfg = await getAutoConfig(); // read settings once per tick
   await maybeCatchUpAutoClockIn(snapshot, cfg);
   // A break that just started makes this snapshot stale (we're now clocked
   // out), so skip auto clock-out until the next tick.
   if (!(await maybeAutoBreak(snapshot, cfg))) await maybeAutoClockOut(snapshot, cfg);
-  await maybeNotifyBirthdays(cfg);
-  await maybeCheckInbox(cfg);
+  return cfg;
 }
 
 // Returns { snapshot } on success, or { snapshot: null, reason } where reason
@@ -411,10 +520,14 @@ async function getMarkers() {
   return m || {};
 }
 
-async function setMarker(key, value) {
-  const markers = await getMarkers();
-  markers[key] = value;
-  await Storage.set({ [Storage.KEYS.AUTO_MARKERS]: markers });
+// Read-modify-write under its own lock: the birthday check runs outside
+// the automation lock and could otherwise drop another marker's write.
+function setMarker(key, value) {
+  return navigator.locks.request('shiftmate-markers', async () => {
+    const markers = await getMarkers();
+    markers[key] = value;
+    await Storage.set({ [Storage.KEYS.AUTO_MARKERS]: markers });
+  });
 }
 
 // A rejected automatic punch (e.g. 403: web clock-in disabled, location

@@ -53,12 +53,14 @@ async function restoreBreakAlarm() {
 // Chrome checks the store every few hours and applies an update only once
 // the extension is idle. Ask for a check when the browser starts, and apply
 // a downloaded update straight away, between punches.
+// #chrome-only-start (Firefox has no requestUpdateCheck; the build swaps in a no-op)
 async function checkForUpdate() {
   try {
     // Chrome throttles this itself and answers 'throttled' if asked too often.
     await chrome.runtime.requestUpdateCheck?.();
   } catch (_) { /* unpacked/dev builds have no update URL */ }
 }
+// #chrome-only-end
 //
 // The event fires once per update. If we can't reload right then (popup
 // open), remember it and retry after each tick: Firefox, unlike Chrome,

@@ -59,13 +59,19 @@ firefox.browser_specific_settings = {
   gecko_android: { strict_min_version: '142.0' }
 };
 firefox.icons = { ...firefox.icons, 16: 'src/icons/smily-pumpkin-16.png' };
-// The event page has a DOM and geolocation, so drop the Chrome offscreen code.
-const stripChromeOnly = (code) => {
-  const out = code.replace(/\/\/ #chrome-only-start[\s\S]*?\/\/ #chrome-only-end\n/g, 'const offscreenLocation = async () => null;\n');
+// Swap each `// #chrome-only-start … // #chrome-only-end` block for a
+// Firefox stand-in, so AMO's validator doesn't see Chrome-only APIs.
+const stripChromeOnly = (replacement) => (code) => {
+  const out = code.replace(/\/\/ #chrome-only-start[\s\S]*?\/\/ #chrome-only-end\n/g, replacement);
   if (out === code) throw new Error('chrome-only markers not found');
   return out;
 };
 pack('firefox', firefox, {
   exclude: ['src/offscreen.html', 'src/offscreen.js'],
-  transform: { 'src/utils/location.js': stripChromeOnly }
+  transform: {
+    // The event page has a DOM and geolocation: no offscreen document.
+    'src/utils/location.js': stripChromeOnly('const offscreenLocation = async () => null;\n'),
+    // No requestUpdateCheck in Firefox; it checks AMO for updates itself.
+    'src/background.js': stripChromeOnly('async function checkForUpdate() {}\n')
+  }
 });

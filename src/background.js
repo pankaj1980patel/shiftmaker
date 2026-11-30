@@ -6,6 +6,7 @@ import { fetchTodayAttendance } from './utils/attendance.js';
 import { getDayStatus, getTargetHours, getInboxCounts, KEKA_ROUTES } from './utils/workday.js';
 import { dateKey, hhmmToMinutes, minutesToHHMM, minutesOfDay, formatDuration, formatClock } from './utils/time.js';
 import { withAutomationLock } from './utils/lock.js';
+import { BROWSER } from './utils/browser.js';
 
 const DEFAULT_TARGET_HOURS = 8; // used until the shift length is known
 const BADGE_REFRESH_MIN = 1;
@@ -219,7 +220,7 @@ async function endBreak() {
   if (Date.now() - active.returnAt > BREAK_END_GRACE_MS) {
     await Storage.clear([Storage.KEYS.ACTIVE_BREAK]);
     notifyUser('Break ended while you were away 👻',
-      `Your break was due to end at ${formatClock(active.returnAt)}, but Chrome was asleep too. We didn't punch you in — do it yourself if you're working.`);
+      `Your break was due to end at ${formatClock(active.returnAt)}, but ${BROWSER.name} was asleep too. We didn't punch you in — do it yourself if you're working.`);
     return;
   }
 
@@ -370,7 +371,7 @@ function notifyUser(title, message) {
 
 // Firefox notifications have no action buttons (passing them throws), so
 // there the reprompt is a plain notification that opens Keka when clicked.
-const NOTIF_BUTTONS = !/Firefox\//.test(navigator.userAgent);
+const NOTIF_BUTTONS = BROWSER.id !== 'firefox';
 
 function promptReclockOut(thresholdMin) {
   const past = `It's past your ${minutesToHHMM(thresholdMin)} clock-out and you punched back in. Workaholic much?`;
@@ -431,9 +432,10 @@ async function maybeNotifyBirthdays(cfg) {
 // === Auto break ===
 
 // Once a day, inside the configured window, punch OUT and schedule the
-// break_end alarm to punch back IN after breakMinutes. The break is kept
-// inside the window: it only starts while there's still room for the full
-// length (latest start = breakTo − breakMinutes).
+// break_end alarm to punch back IN after breakMinutes. The start time is
+// picked at random each day, and the whole break stays inside the window:
+// it only starts while there's still room for the full length (latest
+// start = breakTo − breakMinutes).
 // Resolves to true only when a break was started.
 async function maybeAutoBreak(snapshot, cfg, now = new Date()) {
   if (!cfg.breakEnabled || !snapshot.isClockedIn) return false;
@@ -443,7 +445,8 @@ async function maybeAutoBreak(snapshot, cfg, now = new Date()) {
   if (from === null || to === null || to - from < minutes) return false;
 
   const nowMin = minutesOfDay(now);
-  if (nowMin < from || nowMin > to - minutes) return false;
+  const latest = to - minutes;
+  if (nowMin < from || nowMin > latest) return false;
 
   const today = dateKey(now);
   const markers = await getMarkers();
@@ -459,6 +462,9 @@ async function maybeAutoBreak(snapshot, cfg, now = new Date()) {
     await setMarker('lastAutoBreakDate', today);
     return false;
   }
+
+  // Wait for today's randomly picked start minute.
+  if (nowMin < await plannedBreakStart(markers, today, from, latest, nowMin)) return false;
 
   // Mark first so a slow punch can't trigger a second break next minute.
   await setMarker('lastAutoBreakDate', today);
@@ -513,6 +519,19 @@ async function maybeCheckInbox(cfg) {
 async function getAutoConfig() {
   const { [Storage.KEYS.AUTO_CONFIG]: cfg } = await Storage.get(Storage.KEYS.AUTO_CONFIG);
   return { ...DEFAULT_AUTO_CONFIG, ...(cfg || {}) };
+}
+
+// Today's random auto-break start (minutes since midnight), picked on the
+// first tick inside the window and kept in the markers so it survives
+// worker restarts. Changing the window or length re-picks it, from now
+// onwards, so a new plan never lands in the past and fires at once.
+async function plannedBreakStart(markers, today, from, latest, nowMin) {
+  const key = `${today}|${from}|${latest}`;
+  if (markers.autoBreakPlan?.key === key) return markers.autoBreakPlan.startMin;
+  const earliest = Math.max(from, nowMin);
+  const startMin = earliest + Math.floor(Math.random() * (latest - earliest + 1));
+  await setMarker('autoBreakPlan', { key, startMin });
+  return startMin;
 }
 
 async function getMarkers() {
@@ -587,7 +606,7 @@ async function maybeCatchUpAutoClockIn(snapshot, cfg) {
     const day = await getDayStatus().catch(() => ({ off: false }));
     if (day.off) return; // weekend / holiday / leave: sleeping in is allowed
     notifyUser('Overslept? 😴',
-      `Chrome wasn't running at your ${cfg.inTime} clock-in time, so we didn't punch you in. Do it yourself if you're working.`);
+      `At your ${cfg.inTime} clock-in time ${BROWSER.name} wasn't running, so we didn't punch you in. Do it yourself if you're working.`);
   }
 }
 

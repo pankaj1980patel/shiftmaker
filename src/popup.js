@@ -3,6 +3,7 @@ import { API, onAuthRequired } from './utils/api.js';
 import { grabTokensFromKekaTab, saveGrabbedTokens } from './utils/grab-tokens.js';
 import { fetchTodayAttendance } from './utils/attendance.js';
 import { AUTOMATION_LOCK } from './utils/lock.js';
+import { BROWSER, STORE_URL } from './utils/browser.js';
 import { dateKey, hhmmToMinutes, minutesToHHMM, formatDuration, formatClock, unwrap } from './utils/time.js';
 import { fetchBirthdays, birthdayWhen } from './utils/birthdays.js';
 import {
@@ -203,6 +204,7 @@ async function loadSettingsData() {
   ui.settingTenant.textContent = tenant || 'not set';
   ui.settingVersion.textContent = chrome.runtime.getManifest?.().version || '—';
   prefillBugReport();
+  setRateLink();
   ui.settingTenant.title = tenant || '';
 
 
@@ -442,19 +444,26 @@ function setLoginError(msg) {
   ui.loginError.textContent = msg;
 }
 
+// Rate link for the store this browser installs from; no listing → no link.
+function setRateLink() {
+  const link = document.getElementById('about-rate');
+  if (!link) return;
+  if (STORE_URL) link.href = STORE_URL;
+  else link.remove();
+}
+
 // Pre-fill the GitHub issue with version + browser (nothing personal) so a
 // bug report is one click and the frog has what it needs to debug.
 function prefillBugReport() {
   const link = document.getElementById('about-bug');
   if (!link) return;
   const version = chrome.runtime.getManifest?.().version || '?';
-  const chromeVer = (navigator.userAgent.match(/Chrome\/([\d.]+)/) || [])[1] || '?';
   const body = [
     '**What happened?**', '', '',
     '**What did you expect?**', '', '',
     '**Steps to reproduce**', '1. ', '',
     '---',
-    `ShiftMate ${version} · Chrome ${chromeVer} · ${navigator.platform || '?'}`,
+    `ShiftMate ${version} · ${BROWSER.name} ${BROWSER.version} · ${navigator.platform || '?'}`,
     '_Please don’t paste tokens, passwords or colleagues’ names._'
   ].join('\n');
   const url = new URL('https://github.com/pankaj1980patel/shiftmaker/issues/new');
@@ -1521,7 +1530,7 @@ async function performPunch(type) {
       if (type === 'IN') showIdleBreakUI();
       setStatus(type === 'IN' ? 'in' : 'out', type === 'IN' ? STATUS_TEXT.in : STATUS_TEXT.out);
       toast(response.locationMissing
-        ? `Punched ${type} — but without your location (Chrome couldn’t get it 🛰️). Allow location for Chrome in system settings.`
+        ? `Punched ${type} — but without your location (${BROWSER.name} couldn’t get it 🛰️). Allow location for ${BROWSER.name} in system settings.`
         : (type === 'IN' ? pick(PUNCH_IN_TOASTS) : pick(PUNCH_OUT_TOASTS)),
         response.locationMissing ? 'warn' : 'success',
         response.locationMissing ? 7000 : 3000);

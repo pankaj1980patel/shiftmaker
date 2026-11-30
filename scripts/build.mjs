@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Builds store packages from the same source:
 //   dist/shiftmate-chrome-v<version>.zip   (manifest as-is)
+//   dist/shiftmate-edge-v<version>.zip     (manifest as-is; for Edge Add-ons)
 //   dist/shiftmate-firefox-v<version>.zip  (manifest adapted for Firefox)
 // Usage: node scripts/build.mjs
 import { execFileSync } from 'node:child_process';
@@ -32,6 +33,12 @@ function pack(name, mf, { exclude = [], transform = {} } = {}) {
 }
 
 pack('chrome', manifest);
+
+// Edge is Chromium: it runs the Chrome package unchanged (service worker,
+// offscreen geolocation, notification buttons). A separate zip just keeps
+// each store upload its own file; browser-specific text and the store link
+// are picked at runtime (src/utils/browser.js).
+pack('edge', manifest);
 
 // Firefox: event page instead of a service worker (it has a DOM, so
 // geolocation works there directly and no offscreen document is needed),

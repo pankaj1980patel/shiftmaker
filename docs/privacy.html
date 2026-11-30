@@ -85,7 +85,7 @@
   <main>
     <header>
       <h1>ShiftMate — Privacy Policy</h1>
-      <div class="subtitle">Last updated: 14 November 2026</div>
+      <div class="subtitle">Last updated: 16 November 2026</div>
     </header>
 
     <p>
@@ -126,7 +126,7 @@
         </li>
         <li>
           <strong>Device location</strong> (latitude and longitude) — read
-          from Chrome only at the moment you punch in or out, and only when
+          from your browser only at the moment you punch in or out, and only when
           your company's Keka attendance policy requires a location for web
           clock-in. It is sent to Keka with that punch, exactly as Keka's own
           web app does, and is never stored or sent anywhere else. If
@@ -168,7 +168,8 @@
       Sign-in tokens, the active break and other device-specific state are
       kept in <code>chrome.storage.local</code> on this computer only.
       Your settings and Keka subdomain are kept in
-      <code>chrome.storage.sync</code> so they follow your Chrome profile.
+      <code>chrome.storage.sync</code> so they follow your browser profile
+      (your Google account in Chrome, your Microsoft account in Edge).
       Short-lived API caches live in <code>chrome.storage.session</code> and
       are cleared when the browser closes. Nothing is written to any
       external database, file, or remote server operated by the extension
@@ -211,7 +212,8 @@
       You can clear every piece of data ShiftMate has stored at any time
       via the popup's <strong>Settings → Reset Everything</strong> button,
       or by removing the extension from
-      <code>chrome://extensions/</code>.
+      <code>chrome://extensions/</code> (Chrome) or
+      <code>edge://extensions/</code> (Edge).
     </p>
 
     <h2>7. Children</h2>
